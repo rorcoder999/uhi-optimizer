@@ -1,0 +1,22 @@
+# UHI-Optimizer -- OPTIONAL dynamic-tiling dependencies (Phase 9)
+#
+# NOT installed by setup_local.bat. Kept separate deliberately.
+#
+# WHY SEPARATE
+# rio-tiler depends on `color-operations`, which as of 2026-07-29 publishes no
+# cp314 wheel. Installing it from source requires Microsoft Visual C++ 14.0+
+# Build Tools (a multi-GB install). That is a heavy prerequisite to impose on
+# every developer for a capability not needed until Phase 9.
+#
+# THE ALTERNATIVE
+# The project brief allows "rio-tiler + titiler-style dynamic tiles, OR
+# pre-baked XYZ tiles". The pre-baked route needs only rasterio + matplotlib,
+# both already in requirements.txt, and has the additional benefit of making
+# the Phase 12 offline demo mode trivial. Phase 9 should default to pre-baked
+# tiles and treat dynamic tiling as an enhancement.
+#
+# TO INSTALL ANYWAY (requires MSVC Build Tools, or Python 3.11/3.12 where
+# prebuilt wheels exist):
+#     .venv\Scripts\python.exe -m pip install -r requirements-tiling.txt
+
+rio-tiler>=6.0

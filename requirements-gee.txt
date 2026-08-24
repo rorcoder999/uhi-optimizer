@@ -1,0 +1,13 @@
+# UHI-Optimizer -- OPTIONAL Google Earth Engine acquisition dependencies
+#
+# NOT installed by setup_local.bat. Used only by scripts/fetch_gee_yearly.py
+# to pull the yearly LST / NDVI-NDBI-NDWI series (2016-2025). The core
+# pipeline does not import ee or geemap anywhere -- acquisition is a one-time
+# offline step, not a runtime dependency.
+#
+# Install:  .venv\Scripts\python.exe -m pip install -r requirements-gee.txt
+# Auth (once per machine):
+#   .venv\Scripts\python.exe -c "import ee; ee.Authenticate()"
+
+earthengine-api>=1.0
+geemap>=0.32

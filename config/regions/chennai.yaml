@@ -1,0 +1,954 @@
+﻿# =============================================================================
+# REGION DEFINITION - Greater Chennai
+# =============================================================================
+# This file is the ONLY Chennai-specific artefact in the system. The core engine
+# reads a region file and knows nothing else about the study area. To run the
+# same pipeline on another city, write another file like this one.
+#
+# All bbox / CRS / resolution values below were MEASURED from the rasters on
+# disk (see `measured` blocks), not assumed. Where a measured value disagrees
+# with the declared AOI, the disagreement is recorded explicitly rather than
+# silently reconciled.
+# =============================================================================
+
+name: chennai
+display_name: Greater Chennai Metropolitan Region
+country: India
+timezone: Asia/Kolkata
+
+# =============================================================================
+# DATA ACQUISITION STATUS -- 2026-08-10
+# =============================================================================
+# 107 of 109 declared datasets present (6.7 GB), 12/12 required, all resolving
+# from the project root alone. Every year-series is complete for 2016-2025:
+#
+#   lst_splitwindow_yearly   30 m   SO1 deliverable + single-channel baseline
+#   lst_yearly               30 m   single-channel LST (Landsat, single-sensor)
+#   indices_yearly           30 m   NDVI/NDBI/NDWI (Landsat, single-sensor)
+#   sentinel2_indices_yearly 10 m   NDVI/NDBI/NDWI/FVC (SO2 predictors)
+#   sentinel1_backscatter_y. 10 m   VV/VH SAR (cloud-independent morphology)
+#   modis_lst_yearly          1 km  Terra+Aqua day AND night
+#
+# Plus ERA5 (120 months incl. precipitable water), MODIS monthly (919 rows),
+# 199 GCC wards + 15 zones, five OSM vector layers, GHSL/WorldPop/SRTM/
+# WorldCover.
+#
+# STILL ABSENT, and why it is not a blocker:
+#   utglobus_heights    corrupt on disk (orphan .dbf) -> ghsl_height_2018 used
+#   priority_locations  never supplied -> priority_zones centroids used
+#
+# NOT ACQUIRED, needs credentials or manual sourcing:
+#   ECOSTRESS   70 m day/night. NOT in Earth Engine; needs a NASA Earthdata
+#               account via LP DAAC/AppEEARS. THE most valuable remaining gap:
+#               the tracker's rows 36-37 finding is that LCZ heat ranking
+#               INVERTS between day and night, and MODIS at 1 km spans several
+#               wards so it cannot rank them. ECOSTRESS is what would make the
+#               inversion testable at the unit that holds a budget.
+#   IMD stations    ground validation for SO1
+#   CMDA zoning     alternative aggregation unit
+#
+#   WorldPop 2021-2025 does NOT EXIST -- the collection ends at 2020. This is
+#   resolved, not pending. GHSL population epochs (2020/2025/2030) cover the
+#   later years.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Coordinate reference systems
+# -----------------------------------------------------------------------------
+crs:
+  # Geographic CRS - used for the API surface, web map, and GeoJSON I/O.
+  geographic: EPSG:4326
+  # Projected CRS - WGS84 / UTM zone 44N. ALL area, distance and grid maths
+  # happen here. Metric units are mandatory for morphometry (lambda_p, frontal
+  # area index) and for any cost-per-square-metre calculation.
+  projected: EPSG:32644
+
+# -----------------------------------------------------------------------------
+# Area of interest
+# -----------------------------------------------------------------------------
+aoi:
+  # The AOI as declared in the project brief.
+  declared:
+    bbox_wgs84: [79.70, 12.75, 80.35, 13.35]   # [minx, miny, maxx, maxy]
+
+  # The AOI actually covered by EVERY currently-available raster, i.e. the
+  # intersection of all layer footprints. Measured 2026-07-29.
+  #
+  # WHY THIS IS SMALLER: the analysis-ready layers (multispectral stack,
+  # WorldCover 10 m, GHSL DEM 100 m) were exported from GEE over a narrower
+  # eastern window than the 4326 layers (LST, NDVI, SRTM, GHSL, WorldPop).
+  # The western third of the declared AOI has NO spectral or land-cover data.
+  effective:
+    bbox_wgs84: [80.04804, 12.84902, 80.35008, 13.35022]
+    bbox_utm44n: [396910.0, 1420630.0, 429620.0, 1476040.0]
+    note: >
+      Intersection of all present layers. Covers the Ennore-Manali-Tiruvottiyur
+      corridor, Guindy NP, Pallikaranai Marsh and Vandalur Zoo. Does NOT cover
+      the western declared area (79.70-80.05 E) because no spectral data exists
+      there. IGCAR Kalpakkam (~12.56 N) falls outside BOTH the declared and the
+      effective AOI and cannot be analysed without re-export.
+
+      RESOLVED 2026-07-29: the western shortfall does NOT affect the project's
+      core objective. Greater Chennai Corporation spans 80.140-80.333 E and
+      12.857-13.235 N, so all 199 wards (420.9 km2) fall ENTIRELY inside this
+      effective AOI with ~10 km of margin to the west. Zero wards are truncated.
+      The missing western strip lies outside GCC and matters only for the wider
+      Chennai Metropolitan Area frame used to compute the urban-rural gradient
+      in SUHI intensity - not for ward-level ranking.
+
+  # Which AOI the pipeline should actually use. One of: declared | effective.
+  # 'effective' is the honest default: it is the region where every layer has
+  # real data, so no feature column is silently null across a third of the grid.
+  use: effective
+
+# -----------------------------------------------------------------------------
+# Analysis grid (Phase 2 builds rasters onto this)
+# -----------------------------------------------------------------------------
+grid:
+  resolution_m: 100          # analysis cell size in the projected CRS
+  snap_to_multiple: true     # snap grid origin to a clean multiple of resolution
+  align_reference: ghsl_dem_100m   # dataset key whose grid origin we snap to
+
+# -----------------------------------------------------------------------------
+# Temporal extent
+# -----------------------------------------------------------------------------
+time:
+  year_min: 2016
+  year_max: 2025
+  # Pre-monsoon / summer months used for the peak-heat composite.
+  summer_months: [3, 4, 5, 6]
+  # Months where optical data is unreliable over Chennai (NE monsoon cloud).
+  unreliable_months: [10, 11, 12]
+
+# -----------------------------------------------------------------------------
+# Data roots - searched IN ORDER for each dataset's relative path.
+# -----------------------------------------------------------------------------
+# CONSOLIDATED 2026-08-06. All 107 present datasets now resolve from the
+# `project` root alone -- VERIFIED by reloading with the other roots removed:
+# 107/109 present, 12/12 required, pipeline_ready=True. The only absentees are
+# the two known-broken optional layers (utglobus_heights, priority_locations).
+#
+# The Downloads roots are RETAINED as a read-only fallback, not because
+# anything needs them. `project` is listed first, so it always wins; the
+# fallbacks only matter if a project file is lost. Deleting the Downloads
+# bundles would now be safe.
+#
+# HISTORY: these roots originally existed because the collected data was spread
+# across Downloads and starting work mattered more than tidying. That was fine
+# until the volume grew -- Downloads is volatile (browsers overwrite it, cleanup
+# tools empty it, and it already held duplicates such as
+# `Chennai_Buildings_Attributes(1).csv`), and by the end 33 datasets totalling
+# 605 MB still lived there. scripts/consolidate_data.py copied them in.
+#
+# NOTE FOR ANYONE EDITING PATHS BELOW: a dataset's `path` is resolved against
+# each root IN ORDER. Copying a file into the project tree is only half a
+# consolidation -- the declared path must ALSO be updated to the new
+# project-relative location, or it silently keeps resolving from Downloads.
+# That trap was hit once here and caught only by reloading with the fallback
+# roots removed. Re-run that check after any bulk path change.
+data_roots:
+  - id: project
+    path: "C:/Users/you/Documents/Chennai_Urban_Heat_Project"
+  - id: downloads
+    path: "C:/Users/you/Downloads"
+  - id: morphology_bundle
+    path: "C:/Users/you/Downloads/Chennai_Morphology_Data-20260728T171826Z-1-001/Chennai_Morphology_Data"
+  - id: population_bundle
+    path: "C:/Users/you/Downloads/Chennai_Population_Data-20260728T173023Z-1-001/Chennai_Population_Data"
+
+# -----------------------------------------------------------------------------
+# Priority zones - used as physical plausibility anchors in Phase 3.
+# -----------------------------------------------------------------------------
+# These are reference points, NOT model inputs. Phase 3 asserts that the cool
+# references really are cooler than the hot reference; if that check fails, the
+# water mask or the LST calibration is wrong.
+priority_zones:
+  - id: ennore_manali_tiruvottiyur
+    label: Ennore-Manali-Tiruvottiyur industrial corridor
+    role: hot_reference
+    centroid_wgs84: [80.2870, 13.1900]
+    radius_m: 4000
+  - id: guindy_np
+    label: Guindy National Park
+    role: cool_reference
+    centroid_wgs84: [80.2400, 13.0060]
+    radius_m: 1500
+  - id: pallikaranai
+    label: Pallikaranai Marshland
+    role: cool_reference
+    centroid_wgs84: [80.2100, 12.9400]
+    radius_m: 2000
+  - id: vandalur_zoo
+    label: Arignar Anna Zoological Park (Vandalur)
+    role: cool_reference
+    centroid_wgs84: [80.0820, 12.8750]
+    radius_m: 2000
+  - id: igcar_kalpakkam
+    label: IGCAR Kalpakkam
+    role: out_of_aoi
+    centroid_wgs84: [80.1750, 12.5580]
+    radius_m: 2000
+    note: Outside both declared and effective AOI. Registered for traceability only.
+
+# =============================================================================
+# DATASET REGISTRY
+# =============================================================================
+# Every dataset the pipeline knows about, whether or not it is on disk.
+# Datasets that are absent are NOT removed from this list - their absence is
+# the point. /health turns this registry into an acquisition checklist.
+#
+#   required: true   -> pipeline cannot produce its core output without this.
+#                       Under startup_policy=strict, a missing one aborts boot.
+#   required: false  -> enriches the result; absence degrades but does not break.
+#
+# `expect` values are asserted by Phase 2 validators, not by Phase 1.
+# =============================================================================
+datasets:
+
+  # --- Satellite: analysis-ready multispectral stack --------------------------
+  phase1_stack_30m:
+    family: satellite
+    kind: raster
+    required: true
+    path: 01_Raw_Data/Satellite/Multispectral_Stack/chennai_phase1_stack_30m.tif
+    description: >
+      Pre-computed 8-band summer composite. The single most valuable file on
+      disk: it already carries LST, the three indices, broadband albedo and an
+      LST anomaly on a common 30 m UTM grid.
+    bands: [LST, NDVI, NDBI, NDWI, ALBEDO, LST_p90, LST_ANOM, N_OBS]
+    units: {LST: degC, LST_p90: degC, LST_ANOM: degC, N_OBS: count}
+    expect: {crs: EPSG:32644, res_m: 30, band_count: 8}
+    measured: {crs: EPSG:32644, size: [1091, 1848], res_m: 30, nodata: null}
+
+  # --- Satellite: single-epoch full-AOI layers --------------------------------
+  lst_full_aoi:
+    family: satellite
+    kind: raster
+    required: false
+    path: 01_Raw_Data/Satellite/LST_Landsat/Yearly_Summer/Chennai_LST.tif
+    description: Single-epoch LST over the FULL declared AOI, geographic CRS.
+    units: {band_1: degC}
+    expect: {crs: EPSG:4326, band_count: 1}
+    measured: {crs: EPSG:4326, size: [2413, 2228], res_deg: 0.000269, nodata: null}
+
+  ndvi_full_aoi:
+    family: satellite
+    kind: raster
+    required: false
+    path: 01_Raw_Data/Satellite/Vegetation_Indices/Chennai_NDVI.tif
+    description: Single-epoch NDVI over the FULL declared AOI, geographic CRS.
+    expect: {crs: EPSG:4326, band_count: 1, value_range: [-1.0, 1.0]}
+    measured: {crs: EPSG:4326, size: [2413, 2228], nodata: null}
+
+  # --- Land cover --------------------------------------------------------------
+  worldcover_10m:
+    family: landcover
+    kind: raster
+    required: true
+    path: 01_Raw_Data/LandCover/ESA_WorldCover/chennai_worldcover_10m.tif
+    description: >
+      ESA WorldCover 10 m, already reprojected to UTM. Class 80 (permanent
+      water) is a primary input to the Phase 2 water mask.
+    categorical: true
+    expect: {crs: EPSG:32644, res_m: 10, band_count: 1}
+    measured: {crs: EPSG:32644, size: [3271, 5541], dtype: int16, nodata: null}
+
+  # --- Urban morphology --------------------------------------------------------
+  ghsl_dem_100m:
+    family: morphology
+    kind: raster
+    required: true
+    path: 01_Raw_Data/Urban_Morphology/GHSL/Built_Height/chennai_ghsl_dem_100m.tif
+    description: >
+      5-band GHSL composite already on the 100 m analysis grid. Serves as the
+      grid alignment reference for Phase 2.
+    bands: [BUILT_M2, HEIGHT_M, VOLUME_M3, POP, ELEV_M]
+    expect: {crs: EPSG:32644, res_m: 100, band_count: 5}
+    measured: {crs: EPSG:32644, size: [328, 555], res_m: 100, nodata: null}
+
+  srtm_terrain:
+    family: terrain
+    kind: raster
+    required: true
+    path: 01_Raw_Data/Urban_Morphology/Terrain/Chennai_SRTM_Terrain.tif
+    bands: [elevation_m, slope_deg, aspect_deg]
+    expect: {crs: EPSG:4326, band_count: 3}
+    measured: {crs: EPSG:4326, size: [2413, 2228], nodata: null}
+
+  ghsl_height_2018:
+    family: morphology
+    kind: raster
+    required: true
+    path: 01_Raw_Data/Urban_Morphology/GHSL/Built_Height/Chennai_GHSL_Height_2018.tif
+    description: Built height 2018. Fallback for SVF when UT-GLOBUS is absent.
+    units: {band_1: m}
+    expect: {crs: EPSG:4326, band_count: 1, min_value: 0.0}
+    measured: {crs: EPSG:4326, size: [725, 669], nodata: null}
+
+  ghsl_smod_2025:
+    family: morphology
+    kind: raster
+    required: false
+    path: 01_Raw_Data/Urban_Morphology/GHSL/Settlement_Model/Chennai_GHSL_SMOD_2025.tif
+    categorical: true
+    expect: {crs: EPSG:4326, band_count: 1}
+    measured: {crs: EPSG:4326, size: [725, 669], dtype: int16}
+
+  buildings_attributes:
+    family: morphology
+    kind: tabular
+    required: false
+    path: 01_Raw_Data/Urban_Morphology/Buildings/OpenBuildings_GEE/Chennai_Buildings_Attributes.csv
+    description: >
+      Google Open Buildings footprint attributes (lon/lat/area/confidence).
+      ~385 MB - must be read in chunks, never loaded whole.
+    chunked: true
+    expect: {columns: [longitude, latitude, area_in_meters, confidence]}
+
+  # --- Meteorology --------------------------------------------------------------
+  era5_diurnal_climatology:
+    family: meteorology
+    kind: tabular
+    required: false
+    path: 01_Raw_Data/Meteorology/ERA5/Chennai_ERA5_Diurnal_Climatology.csv
+    description: >
+      Mean air temperature, humidity, wind and radiation for every
+      (month, hour) slot across 2016-2025 - 288 rows describing the average
+      day in each month. Built from ERA5-Land HOURLY.
+    acquire: scripts/fetch_era5_diurnal.py
+    why_needed: >
+      Every other meteorological input in this project is MONTHLY, yet the
+      system is specified to model the diurnal cycle: the UI carries an
+      hour-of-day slider, cooling scenarios must report day and night
+      separately (tree canopy shades by day but traps outgoing longwave at
+      night), and the literature tracker's strongest finding is that LCZ heat
+      ranking INVERTS between day and night. None of that is answerable from a
+      monthly mean.
+    timezone_caveat: >
+      ERA5 timestamps are UTC and Chennai is UTC+5:30 - a HALF-hour offset, so
+      local solar time never lands on a whole UTC hour. Both `hour_utc` and
+      `hour_local` are emitted. Reading hour_utc as local would shift the whole
+      diurnal curve by 5.5 h and place the apparent temperature peak near
+      sunrise.
+    build_note: >
+      Built one (month, hour) slot per request, 288 in total. Batching a whole
+      month into one request returned "User memory limit exceeded" - each slot
+      averages ~300 hourly images over seven bands.
+
+  terraclimate_monthly:
+    family: meteorology
+    kind: tabular
+    required: false
+    path: 01_Raw_Data/Meteorology/TerraClimate/Chennai_TerraClimate_Monthly.csv
+    description: >
+      TerraClimate monthly water balance at ~4 km: vapour pressure deficit,
+      actual/potential evapotranspiration, soil moisture, climatic water
+      deficit, PDSI, radiation, wind, min/max temperature, precipitation.
+    acquire: scripts/fetch_terraclimate.py
+    why_needed: >
+      ERA5-Land resolves barely 4 x 6 cells over this AOI; TerraClimate at 4 km
+      gives more than twice the detail, and adds the WATER BALANCE that ERA5
+      lacks. VPD is the direct physical driver of evapotranspiration, so it -
+      not temperature - is what the Phase 6 greening "evapotranspiration proxy"
+      should be built on.
+    coverage_caveat: >
+      MEASURED: covers 2016-2024 only; 2025 is NOT yet published. That is 9 of
+      the 10 requested years. Features built on it must stop at 2024 or carry
+      an explicit gap - forward-filling the last year would fabricate a
+      drought state.
+    finding: >
+      MEASURED summer 2016-2024: AET/PET = 0.34. Chennai's summer surface
+      transpires only about a THIRD of what the available energy would allow,
+      so it is strongly MOISTURE-LIMITED, not energy-limited.
+
+      This bears directly on Phase 6. The brief anticipates roughly -1.4 degC
+      per treated pixel from greening, which implicitly assumes vegetation can
+      transpire freely. At AET/PET = 0.34 that assumption does not hold here:
+      unirrigated planting will deliver materially less latent-heat cooling
+      than the energy budget suggests, and water availability is as much the
+      binding constraint as canopy cover. Any greening intervention modelled
+      in Phase 6 should carry an irrigation assumption stated explicitly, and
+      the cost model in Phase 7 should price it.
+    cross_validation: >
+      TerraClimate's water balance and this project's own split-window LST are
+      INDEPENDENT products - different sensors, different agencies, different
+      physics. Comparing them per year over land is therefore a real check on
+      both, and all three moisture metrics come out with the physically
+      expected sign:
+
+        corr(LST, AET/PET)       = -0.641  p=0.063   drier years hotter
+        corr(LST, soil moisture) = -0.489  p=0.181   drier years hotter
+        corr(LST, VPD)           = +0.523  p=0.149   thirstier air hotter
+
+      With n=9 none clears p<0.05 on its own, so no single one is conclusive.
+      But three independent moisture measures agreeing in direction is stronger
+      than any one p-value suggests, and the extremes are the striking part:
+
+        2019  AET/PET 0.15 (lowest)   LST 42.62 degC (HIGHEST)
+        2021  soil 97.6 mm (highest)  LST 37.60 degC (LOWEST)
+
+      2019 is the year of Chennai's "Day Zero" water crisis, when the city's
+      reservoirs ran dry. That the most moisture-starved summer in the record is
+      also the hottest surface is exactly what evaporative-cooling physics
+      predicts, and it emerges here from two datasets that know nothing about
+      each other. It is good evidence that the split-window retrieval is
+      tracking real surface energy balance rather than retrieval artefacts.
+
+  chirps_monthly:
+    family: meteorology
+    kind: tabular
+    required: false
+    path: 01_Raw_Data/Meteorology/Rainfall_CHIRPS/Chennai_CHIRPS_Monthly.csv
+    description: CHIRPS monthly rainfall. Missing months flagged -9999.
+    nodata_flag: -9999
+
+  # --- Thermal time series -------------------------------------------------------
+  lst_monthly_timeseries:
+    family: satellite
+    kind: tabular
+    required: false
+    path: 01_Raw_Data/Satellite/LST_Landsat/Monthly_TimeSeries/Chennai_LST_Monthly_TimeSeries.csv
+    description: AOI-mean LST by month, 2016-2025. Missing months flagged -9999.
+    nodata_flag: -9999
+
+  lst_yearly_timeseries:
+    family: satellite
+    kind: tabular
+    required: false
+    path: 01_Raw_Data/Satellite/LST_Landsat/Yearly_Summer/Chennai_LST_TimeSeries.csv
+    description: AOI-mean summer LST by year, 2016-2025.
+    nodata_flag: -9999
+
+  # --- Population -----------------------------------------------------------------
+  worldpop_agesex_2020_full:
+    family: population
+    kind: raster
+    required: false
+    path: 01_Raw_Data/Population/WorldPop_AgeSex/Chennai_WorldPop_AgeSex_2020_Full.tif
+    description: Full WorldPop age/sex structure, 2020 only.
+
+  elderly_65plus_2020:
+    family: population
+    kind: raster
+    required: true
+    path: 01_Raw_Data/Population/WorldPop_AgeSex/Chennai_Elderly_65plus_2020.tif
+    description: >
+      Elderly density. Drives objective 2 of the Phase 7 optimisation and the
+      Phase 12 equity lens. Density layer - must resample sum-preserving.
+    density: true
+    expect: {crs: EPSG:4326, band_count: 1}
+    measured: {crs: EPSG:4326, size: [725, 669]}
+
+  children_0to4_2020:
+    family: population
+    kind: raster
+    required: true
+    path: 01_Raw_Data/Population/WorldPop_AgeSex/Chennai_Children_0to4_2020.tif
+    density: true
+    expect: {crs: EPSG:4326, band_count: 1}
+
+  population_yearly_total:
+    family: population
+    kind: tabular
+    required: false
+    path: 01_Raw_Data/Population/Population_TimeSeries/Chennai_Population_Yearly_Total.csv
+
+  # ===========================================================================
+  # KNOWN-ABSENT DATASETS
+  # ---------------------------------------------------------------------------
+  # Registered deliberately so /health reports them as MISSING. Do not delete
+  # these entries to make the health check look green.
+  # ===========================================================================
+
+  era5_monthly:
+    family: meteorology
+    kind: tabular
+    required: true
+    path: 01_Raw_Data/Meteorology/ERA5/Chennai_ERA5_Monthly.csv
+    description: >
+      ERA5 monthly air temp, dewpoint, wind u/v, solar, precip, plus the
+      precipitable water column. REQUIRED for the Phase 3 comfort proxies
+      (WBGT/UTCI), the Phase 5 meteorology features, and the split-window LST
+      retrieval of Specific Objective 1.
+    acquire: >
+      scripts/fetch_era5_gee.py - built from Earth Engine
+      (ECMWF/ERA5_LAND/MONTHLY_AGGR), NOT the Copernicus CDS. The CDS route in
+      scripts/fetch_era5.py still works and is kept for the offshore wind field,
+      but needs a personal CDS account; the GEE route needs no new credentials
+      because the project is already authenticated for the Landsat work.
+    measured: {rows: 120, cols: 20, years: [2016, 2025], nan_count: 0}
+    nodata_flag: -9999
+    caveat: >
+      ERA5-Land is LAND-ONLY: these fields are masked over the Bay of Bengal.
+      Correct for AOI-mean meteorology driving land-cell features, but a
+      sea-breeze analysis needing offshore wind must use plain ERA5 from CDS.
+      The precipitable water column comes from NCEP/NCAR (2.5 deg), not ERA5 --
+      acceptable because total column water vapour is a smooth synoptic field,
+      but it must NEVER be resampled onto the analysis grid as a spatial
+      predictor.
+    finding: >
+      MEASURED 2026-07-29, and it empirically confirms Specific Objective 1's
+      premise rather than merely citing it: split-window retrieval is required
+      above ~3 g/cm2 precipitable water, and Chennai exceeds that in 75% of
+      summer months (mean 3.36 g/cm2) and 69% of all months, peaking at
+      4.79 g/cm2. Every month from April to November is above the threshold.
+      Single-channel retrieval is therefore degraded for most of the year here,
+      which is exactly the gap the objective targets.
+
+  esa_worldcover_2020:
+    family: landcover
+    kind: raster
+    required: false
+    path: 01_Raw_Data/LandCover/ESA_WorldCover/Chennai_ESA_WorldCover_2020.tif
+    categorical: true
+    acquire: >
+      Present but UNEXTRACTED inside Downloads/drive-download-20260728T175906Z-1-001.zip.
+      Extract that archive to the Downloads root to satisfy this entry.
+
+  esa_worldcover_2021:
+    family: landcover
+    kind: raster
+    required: false
+    path: 01_Raw_Data/LandCover/ESA_WorldCover/Chennai_ESA_WorldCover_2021.tif
+    categorical: true
+    acquire: Same archive as esa_worldcover_2020.
+
+  osm_water_bodies:
+    family: landcover
+    kind: vector
+    required: true
+    path: 01_Raw_Data/LandCover/Water_Bodies/chennai_water_bodies.gpkg
+    description: >
+      Third input to the Phase 2 water mask union, buffered 30 m. The brief is
+      explicit that unmasked water inverts the NDVI-LST correlation sign, so
+      this is treated as required.
+    acquire: osmnx / Overpass - natural=water, waterway, landuse=reservoir
+
+  osm_green_spaces:
+    family: landcover
+    kind: vector
+    required: true
+    path: 01_Raw_Data/LandCover/Green_Infrastructure/chennai_green_spaces.gpkg
+    description: Existing green space. Needed by the Phase 6 feasibility mask.
+    acquire: osmnx - leisure=park, landuse=forest/grass, natural=wood
+
+  osm_landuse:
+    family: landcover
+    kind: vector
+    required: false
+    path: 01_Raw_Data/LandCover/LandUse_OSM/chennai_landuse.gpkg
+    acquire: osmnx - landuse=*
+
+  osm_roads:
+    family: morphology
+    kind: vector
+    required: true
+    path: 01_Raw_Data/Urban_Morphology/Roads/chennai_roads.gpkg
+    description: Drive network. Source of road density and cool-pavement area.
+    acquire: osmnx.graph_from_bbox(network_type="drive")
+
+  osm_buildings:
+    family: morphology
+    kind: vector
+    required: false
+    path: 01_Raw_Data/Urban_Morphology/Buildings/OSM_Buildings/chennai_buildings.gpkg
+    acquire: osmnx - building=*, with levels/height tags
+
+  utglobus_heights:
+    family: morphology
+    kind: vector
+    required: false
+    path: Chennai_UTGLOBUS_BuildingHeights_Polygons.shp
+    description: >
+      UT-GLOBUS building heights, used for SVF and 3D extrusion in the UI.
+      BROKEN ON DISK: only the .dbf attribute table is present in Downloads.
+      A shapefile needs .shp + .shx + .prj alongside it; without geometry the
+      .dbf is unusable. Falls back to ghsl_height_2018.
+    caveat: ~9 m RMSE; known to compress tall-building heights.
+
+  priority_locations:
+    family: reference
+    kind: vector
+    required: false
+    path: 01_Raw_Data/Priority_Locations/chennai_priority_locations.gpkg
+    description: >
+      Polygon geometry for the priority zones. Absent - the `priority_zones`
+      centroid+radius definitions above are the working fallback.
+
+  modis_lst_monthly:
+    family: satellite
+    kind: tabular
+    required: false
+    path: 01_Raw_Data/Satellite/MODIS_LST/Chennai_MODIS_LST_Monthly.csv
+    description: >
+      AOI-mean day/night LST and diurnal range per 8-day composite, both Terra
+      and Aqua, 2016-2025. The long-baseline trend table, and the only
+      nocturnal temperature record in the project.
+    measured: {rows: 919, sensors: [TERRA, AQUA]}
+    acquire: scripts/fetch_modis_lst.py
+
+  # --- Administrative units (Specific Objective 4) ------------------------------
+  chennai_wards:
+    family: administrative
+    kind: vector
+    required: true
+    path: 01_Raw_Data/Administrative/chennai_wards.gpkg
+    description: >
+      Greater Chennai Corporation wards - the administrative unit that actually
+      holds a budget, and therefore the aggregation unit for SO4. The literature
+      review flags "no study aggregates AI heat output to the budget-holding
+      unit" as a core gap; this layer is what closes it.
+    measured: {n_features: 199, area_km2: 420.9, crs: EPSG:4326, source: OSM admin_level=10}
+    acquire: scripts/fetch_admin_boundaries.py (OpenStreetMap)
+    caveat: >
+      OSM community geometry, NOT an official GCC delimitation. 199 wards /
+      420.9 km2 against the published ~200 wards / ~426 km2 - a 1.2% area match,
+      so the vintage is plausible but unverified. Verify against a GCC or CMDA
+      source before any ward ranking is presented to the corporation as
+      authoritative.
+
+  chennai_zones:
+    family: administrative
+    kind: vector
+    required: false
+    path: 01_Raw_Data/Administrative/chennai_zones.gpkg
+    description: >
+      GCC zones (15). Intermediate aggregation between ward and corporation;
+      useful when ward-level results are too noisy to rank confidently.
+    measured: {n_features: 15, area_km2: 431.2, source: OSM admin_level=9}
+
+  chennai_corporation:
+    family: administrative
+    kind: vector
+    required: false
+    path: 01_Raw_Data/Administrative/chennai_corporation.gpkg
+    description: >
+      GCC outer boundary - the core AOI of the project objective (~426 km2)
+      as distinct from the wider Chennai Metropolitan Area analysis frame.
+    measured: {n_features: 3, area_km2: 442.6, source: OSM admin_level=8}
+
+# --- Year-expanded series ------------------------------------------------------
+# Expanded by the config loader into one dataset per year, e.g. lst_yearly_2016.
+series:
+  lst_yearly:
+    family: satellite
+    kind: raster
+    required: false
+    years: [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025]
+    path_template: 01_Raw_Data/Satellite/LST_Landsat/Yearly_Summer/Chennai_LST_{year}.tif
+    description: Per-year summer-median LST. Needed for the Phase 8 trend fit.
+    units: {band_1: degC}
+    acquire: GEE Landsat 8/9 L2 ST_B10, Mar-Jun median. L9 exists only from late 2021.
+
+  lst_splitwindow_yearly:
+    family: satellite
+    kind: raster
+    required: false
+    years: [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025]
+    path_template: 01_Raw_Data/Satellite/LST_Landsat/SplitWindow/Chennai_LST_SW_{year}.tif
+    description: >
+      Specific Objective 1 deliverable. Band 1 LST_SW is the split-window
+      retrieval; band 2 LST_SC is the single-channel ST_B10 product composited
+      identically, kept as the baseline the objective is measured against.
+    bands: [LST_SW, LST_SC]
+    units: {LST_SW: degC, LST_SC: degC}
+    expect: {band_count: 2, res_m: 30, value_range: [10.0, 65.0]}
+    acquire: >
+      scripts/fetch_lst_splitwindow.py. Jimenez-Munoz et al. (2014) coefficients;
+      emissivity from NDVI-threshold fractional vegetation cover; water vapour
+      per scene from NCEP pr_wtr.
+    method_note: >
+      Retrieval is PER SCENE, composited afterwards. The split-window equation
+      is non-linear in (T10-T11), so compositing first would evaluate it at an
+      atmospheric state no scene experienced and pair each brightness
+      temperature with a water-vapour column from the wrong date.
+    caveat: >
+      LANDSAT 8 BAND 11 STRAY LIGHT. USGS advises against quantitative use of
+      L8 band 11; L9 TIRS-2 fixed it. 2016-2021 therefore rests on L8 band 11
+      and is PROVISIONAL. MEASURED over the 2022-2025 overlap, AOI-mean L8 vs
+      L9 split-window differed by -0.18, -0.38, +0.25 and -1.04 degC -- small
+      and inconsistently signed, so no large systematic band 11 bias is
+      evident. That test is CONFOUNDED, however: L8 and L9 image 8 days apart,
+      so it mixes sensor difference with genuinely different atmospheres and
+      cloud masks. It is reassuring, not conclusive.
+    finding: >
+      MEASURED across 2016-2025: split-window runs 1.99 degC COOLER than
+      single-channel on average (per-year range -0.75 to -4.04), mean spatial
+      correlation 0.972. On clean scenes (>=75% AOI coverage, n=44) the
+      per-scene mean difference is -2.26 degC, and split-window has LOWER
+      scene-to-scene variance than single-channel (sd 1.85 vs 2.98) - what a
+      better-conditioned retrieval should look like.
+
+      WATER-VAPOUR DEPENDENCE, the physics check. On all 88 scenes the signed
+      correlation with precipitable water came out +0.27, the WRONG sign. That
+      was an artefact of cloud-wrecked scenes, not of the retrieval: filtering
+      on valid-pixel coverage flips it monotonically to the expected negative
+      sign (+0.27 at 0% coverage, -0.20 at 50%, -0.23 at 75%, -0.38 at 90%)
+      while the scene-mean difference converges on -2.3 degC and its spread
+      collapses from sd 5.60 to 2.16.
+
+      The better-specified test uses the ABSOLUTE difference, because the
+      literature guarantees that single-channel DEGRADES with water vapour but
+      not the direction of its bias: corr(pw, |SW-SC|) = +0.312, p = 0.039,
+      n = 44. The methods do disagree more in wetter atmospheres, as expected.
+    validation_caveat: >
+      Two measurement traps were found and fixed while establishing the above.
+      Both recur across this project, so they are recorded rather than
+      silently patched:
+      (1) ST_B10 uses 0 as a FILL value, which the official scaling maps to
+          -124.15 degC. QA_PIXEL masking does not remove it. Unmasked, per-scene
+          AOI means reached -24.77 degC with sd 8.91. MEDIAN COMPOSITING HID
+          THIS in the yearly product - it was visible only per scene.
+      (2) Comparing mean(SW) against mean(SC) is invalid: the two products mask
+          differently, so the means cover different ground. The difference must
+          be taken PIXELWISE first, then averaged.
+
+      RE-EXPORTED after fixing (1). The yearly composites barely moved -- mean
+      SW-SC went -1.99 to -2.00, and 2023 from -1.82 to -1.82. That is the
+      point of a median: it was already rejecting the fill outliers. The bug
+      was severe PER SCENE and negligible per composite, which is exactly why
+      it survived undetected until the per-scene diagnostic. Robust statistics
+      hide data defects rather than removing them, so any future per-scene work
+      (SO1 validation against UAV or handheld IR) must use the masked reader.
+
+    outlier_to_investigate: >
+      2022 sits well outside the pack at SW-SC = -4.04 degC, driven by an
+      anomalously high single-channel median (42.40 versus a 38-40 norm) while
+      its split-window median (38.28) is unremarkable. Not yet explained;
+      candidates are scene sampling, an unusually dry/hot acquisition set, or a
+      residual SC artefact. Flagged rather than silently averaged over.
+
+  terraclimate_yearly:
+    family: meteorology
+    kind: raster
+    required: false
+    years: [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024]
+    path_template: 01_Raw_Data/Meteorology/TerraClimate/Chennai_TerraClimate_{year}.tif
+    description: >
+      Summer-mean TerraClimate water balance at ~4 km. Spatial companion to
+      terraclimate_monthly, for cells rather than AOI means.
+    bands: [vpd, aet, pet, soil, srad]
+    units: {vpd: kPa, aet: mm, pet: mm, soil: mm, srad: W_m2}
+    expect: {band_count: 5, res_m: 4000}
+    acquire: scripts/fetch_terraclimate.py
+    caveat: >
+      NINE years only (2016-2024) - 2025 is not yet published upstream. Note
+      the deliberately short `years` list: the series must not silently claim a
+      2025 that does not exist.
+      Scale factors are applied on fetch (vpd x0.01, aet/pet/soil x0.1); the
+      raw integers would look like plausible numbers while being 10-100x wrong.
+
+  modis_lst_yearly:
+    family: satellite
+    kind: raster
+    required: false
+    years: [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025]
+    path_template: 01_Raw_Data/Satellite/MODIS_LST/Chennai_MODIS_LST_{year}.tif
+    description: >
+      MODIS 8-day LST composited over the summer, from BOTH Terra and Aqua, day
+      and night. The only NOCTURNAL surface temperature in this project.
+    bands: [TERRA_DAY, TERRA_NIGHT, AQUA_DAY, AQUA_NIGHT]
+    units: {TERRA_DAY: degC, TERRA_NIGHT: degC, AQUA_DAY: degC, AQUA_NIGHT: degC}
+    expect: {band_count: 4, res_m: 1000}
+    measured: {shape: [57, 35], crs: EPSG:4326}
+    acquire: scripts/fetch_modis_lst.py (MOD11A2 + MYD11A2, QC bits 0-1 <= 1)
+    why_two_sensors: >
+      Terra and Aqua sample four different times of day - Terra ~10:30/22:30,
+      Aqua ~13:30/01:30 local. Fetching only Terra, the obvious default, would
+      have understated the daytime peak badly. MEASURED summer means over the
+      decade: Aqua day 39.6 degC vs Terra day 36.6 degC, a 3.0 degC gap, and
+      diurnal range 13.5 degC (Aqua) vs 9.2 degC (Terra). Terra's mid-morning
+      pass simply misses Chennai's thermal peak.
+    role_and_limit: >
+      1 km spans several wards, so this layer must NEVER be used to rank wards.
+      Its three legitimate uses are the long-baseline trend, the DIURNAL
+      day/night signal, and as the coarse input to thermal downscaling.
+      It is the interim stand-in for ECOSTRESS (70 m), which is not in Earth
+      Engine and needs a NASA Earthdata account. Phase 6 requires day and night
+      reported separately, and the tracker's rows 36-37 finding - that LCZ heat
+      ranking INVERTS between day and night - cannot be tested at all without a
+      nocturnal layer.
+
+  sentinel1_backscatter_yearly:
+    family: satellite
+    kind: raster
+    required: false
+    years: [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025]
+    path_template: 01_Raw_Data/Satellite/Sentinel1/Chennai_S1_Backscatter_{year}.tif
+    description: >
+      Sentinel-1 C-band SAR backscatter at 10 m, VV and VH, summer median.
+      Cloud-penetrating, so it is the only sensor here that works through the
+      monsoon; double-bounce from building walls makes VV a strong
+      urban-morphology predictor for the SO2/SO3 feature stack.
+    bands: [VV, VH]
+    units: {VV: dB, VH: dB}
+    expect: {band_count: 2, res_m: 10, crs: EPSG:32644}
+    acquire: >
+      scripts/fetch_sentinel1.py (COPERNICUS/S1_GRD, IW, DESCENDING only),
+      tiled via scripts/gee_tiled_export.py.
+    orbit_note: >
+      Filtered to DESCENDING. SAR backscatter depends on look geometry, so
+      compositing ascending with descending passes averages measurements of
+      different things - severely so over cities, where opposite illumination
+      lights up opposite building faces. MEASURED for summer 2023 over this AOI:
+      20 IW scenes, ALL descending, zero ascending. The hazard does not bite
+      here, but the filter is explicit rather than left to luck.
+    units_note: >
+      S1_GRD is already terrain-corrected and in dB (log power). Compositing
+      uses the MEDIAN, which is rank-based and therefore valid in dB. An
+      arithmetic MEAN in dB would be wrong - the mean of logarithms is not the
+      logarithm of the mean, and speckle makes that error material.
+
+  sentinel2_indices_yearly:
+    family: satellite
+    kind: raster
+    required: false
+    years: [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025]
+    path_template: 01_Raw_Data/Satellite/Sentinel2/Chennai_S2_Indices_{year}.tif
+    description: >
+      Sentinel-2 index stack at 10 m. Supplies the fractional vegetation cover
+      that Specific Objective 1 wants for emissivity, and the fine-resolution
+      predictor stack that Specific Objective 2 needs to downscale the thermal
+      product to street scale.
+    bands: [NDVI, NDBI, NDWI, FVC]
+    expect: {band_count: 4, res_m: 10, crs: EPSG:32644}
+    measured: {shape: [5541, 3271], bounds_utm44n: [396910.0, 1420630.0, 429620.0, 1476040.0]}
+    acquire: >
+      scripts/fetch_sentinel2.py. Exceeds Earth Engine's 48 MiB direct-download
+      cap at 10 m (72 MB per band), so it is fetched in 16 tiles of 18.1 MB via
+      scripts/gee_tiled_export.py and mosaicked locally. Tiles are cut on exact
+      pixel multiples in EPSG:32644; MEASURED seam check found tile-edge
+      column-to-column deltas of only 1.8-3.0x the median, i.e. no seams.
+    nodata_strategy: nan_only
+    nodata_caveat: >
+      DO NOT USE zero_nan ON THIS LAYER, unlike the GEE Landsat exports.
+      FVC is ((NDVI-0.2)/0.3)^2 CLAMPED to [0,1], so every pixel with NDVI at
+      or below 0.2 - all bare ground, water and dense built-up - is legitimately
+      exactly 0.0. Treating 0 as nodata would silently delete precisely the
+      non-vegetated cells this project exists to find and cool.
+      NDBI and NDWI can also be genuinely 0. Only NaN is nodata here.
+    sensor_caveat: >
+      MIXED PROCESSING LEVEL, and the discontinuity is LARGE. Read this before
+      using the FVC band.
+
+      It is the L2A (surface reflectance) PRODUCT that is missing before 2019,
+      not Sentinel-2 imagery. MEASURED summer scene counts over this AOI:
+                2016      2017      2018      2019
+        L1C       20        14        50        50
+        L2A        2         0         1        50
+      So 2016-2018 uses L1C (top-of-atmosphere) and 2019+ uses L2A. The raw
+      acquisitions were always there; only the atmospheric correction was not.
+
+      MEASURED on the SAME 50 scenes in 2019, which isolates processing level
+      from weather:
+        L1C   NDVI +0.1239   NDBI +0.0378   FVC 0.0269
+        L2A   NDVI +0.1898   NDBI +0.0570   FVC 0.1035
+      NDVI differs by 0.066, but FVC differs by a factor of 3.8.
+
+      CORRECTION TO AN EARLIER NOTE IN THIS FILE: a previous version claimed the
+      offset was "acceptable for threshold-based FVC". That was wrong, and
+      backwards. FVC = ((NDVI-0.2)/0.3)^2 clamped both SUBTRACTS a threshold and
+      SQUARES the result, which AMPLIFIES a small NDVI offset instead of
+      absorbing it - most violently just above the 0.2 threshold, which is
+      exactly where sparse urban vegetation sits.
+    usage_rules: >
+      DO NOT use this stack's FVC band for the SO1 emissivity across the decade:
+      a 3.8x FVC step at 2019 would put a discontinuity straight into the
+      split-window LST. Emissivity is instead derived inside
+      scripts/fetch_lst_splitwindow.py from Landsat TOA NDVI on the same scene,
+      which is consistent by construction across all ten years and already at
+      the 30 m thermal resolution.
+
+      DO use this stack for the SO2 10 m downscaling predictors, where relative
+      within-scene spatial contrast carries the signal rather than absolute
+      values, and prefer the 2019+ L2A years when a choice exists.
+
+      DO NOT use it for absolute NDVI trends. Use the Landsat-derived
+      indices_yearly series, which is single-sensor across the whole decade.
+
+  indices_yearly:
+    family: satellite
+    kind: raster
+    required: false
+    years: [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025]
+    path_template: 01_Raw_Data/Satellite/Vegetation_Indices/NDVI_NDBI_NDWI/Chennai_NDVI_NDBI_NDWI_{year}.tif
+    description: >
+      Per-year 3-band index composite (NDVI, NDBI, NDWI). Drives the greening
+      trend in Phase 8.
+    bands: [NDVI, NDBI, NDWI]
+    expect: {band_count: 3, res_m: 30, value_range: [-1.0, 1.0]}
+    acquire: >
+      GEE Landsat 8/9 C02 L2 surface reflectance, Mar-Jun median, 30 m.
+      scripts/fetch_gee_yearly.py --indices-source landsat (the default).
+    sensor_choice_rationale: >
+      SOURCE CHANGED FROM THE ORIGINAL BRIEF, which specified Sentinel-2.
+      MEASURED 2026-07-29: Sentinel-2 L2A has effectively no Chennai coverage
+      before 2019 -- summer scene counts were 2016=2, 2017=0, 2018=1, versus
+      ~50/yr from 2019. An S2-based series would therefore be empty for
+      2016-2018, precisely the early anchor the Phase 8 trend fit needs.
+      Landsat 8/9 covers all ten years (7-16 summer scenes each), giving a
+      single-sensor homogeneous series with no mid-record instrument break,
+      on the same 30 m grid as lst_yearly. At the 100 m analysis grid the
+      resolution difference versus S2's 20 m is immaterial. Sentinel-2
+      remains available for 2019+ via --indices-source s2 if higher spatial
+      detail is ever needed.
+
+  ghsl_built_surface:
+    family: morphology
+    kind: raster
+    required: false
+    years: [1990, 2000, 2010, 2015, 2020, 2025, 2030]
+    path_template: 01_Raw_Data/Urban_Morphology/GHSL/Built_Surface/Chennai_GHSL_BuiltSurface_{year}.tif
+    description: >
+      Built surface epochs. The 1990-2030 span is what makes the Phase 8
+      built-up growth extrapolation possible. No 2018 epoch exists (5-year
+      intervals only) - do not attempt to read one.
+
+  ghsl_pop:
+    family: population
+    kind: raster
+    required: false
+    years: [1990, 2000, 2010, 2015, 2020, 2025, 2030]
+    path_template: 01_Raw_Data/Population/GHSL_Population/Chennai_GHSL_Pop_{year}.tif
+    description: GHSL population epochs, incl. 2025/2030 projections.
+
+  worldpop:
+    family: population
+    kind: raster
+    required: false
+    years: [2016, 2017, 2018, 2019, 2020]
+    path_template: 01_Raw_Data/Population/WorldPop/Chennai_WorldPop_{year}.tif
+    density: true
+    description: WorldPop 100 m totals. Age/sex breakdown exists for 2020 only.
+
+# -----------------------------------------------------------------------------
+# Data quirks the loaders MUST honour (asserted in Phase 2)
+# -----------------------------------------------------------------------------
+quirks:
+  nodata_absent_on_all_rasters: >
+    MEASURED 2026-07-29: every raster on disk reports nodata=None. Nodata
+    cannot be read from the file and must be inferred per layer (sentinel
+    values, NaN, or zero-outside-footprint). Never assume rasterio masks.
+  csv_missing_flag: -9999
+  worldcover_water_class: 80
+  worldcover_wetland_class: 90
+  ndwi_water_threshold: 0.2
+  water_polygon_buffer_m: 30
+  utglobus_mixed_geometry: >
+    UT-GLOBUS Chennai contains Polygon AND LineString features. Filter to
+    polygons on load.
+  sentinel2_unavailable_before_2019: >
+    MEASURED 2026-07-29: Sentinel-2 L2A summer scene counts over this AOI are
+    2016=2, 2017=0, 2018=1, then ~50/yr from 2019. Any S2-derived yearly
+    series is unusable before 2019. The indices_yearly series therefore comes
+    from Landsat instead -- see its sensor_choice_rationale. Do not
+    reintroduce S2 for the full 10-year span.
+  gee_download_size_cap_bytes: 50331648
+  gee_download_size_note: >
+    Earth Engine's direct getPixels download is capped at 48 MiB. A 3-band
+    20 m composite over this AOI is ~70 MB and fails; 30 m is ~24 MB and
+    succeeds. Anything larger must go via an Export task to Drive/GCS rather
+    than geemap.ee_export_image.
+  footprint_mismatch: >
+    Layers exist on two different footprints (see aoi.effective). Phase 2 must
+    clip everything to the effective AOI before stacking.

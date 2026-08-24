@@ -1,0 +1,197 @@
+# =============================================================================
+# APPLICATION CONFIGURATION — UHI-Optimizer
+# =============================================================================
+# Region-independent settings. Anything city-specific belongs in
+# config/regions/<region>.yaml, never here.
+#
+# RULE: no magic numbers in code. If a number influences a result, it lives in
+# this file or in the region file, with a comment saying where it came from.
+# =============================================================================
+
+app:
+  name: UHI-Optimizer
+  version: 0.1.0
+  # Which region file to load from config/regions/<region>.yaml
+  region: chennai
+
+# -----------------------------------------------------------------------------
+# Startup validation policy
+# -----------------------------------------------------------------------------
+# strict : any missing REQUIRED dataset aborts startup with a named error.
+#          Use this in CI and before a demo — it guarantees the pipeline can
+#          actually run end to end.
+# warn   : server starts regardless; /health reports OK/MISSING per dataset.
+#          Use this during data acquisition, when the inventory is incomplete.
+#
+# A missing or malformed CONFIG file is always fatal under both policies —
+# the app cannot meaningfully run without knowing its own settings.
+startup_policy: warn
+
+server:
+  host: 127.0.0.1
+  port: 8000
+  reload: true
+  # CORS is deliberately narrow: the Vite dev server only. Widening this is a
+  # security decision, not a convenience one.
+  cors_origins:
+    - http://localhost:5173
+    - http://127.0.0.1:5173
+
+paths:
+  # All relative to the repository root.
+  artifacts: artifacts
+  logs: logs
+  aligned: artifacts/aligned      # Phase 2 COG output
+  features: artifacts/features    # Phase 3 parquet tables
+  models: artifacts/models        # Phase 5 trained models
+  qa: artifacts/qa                # QA plots and reports
+  cache: artifacts/cache          # tile + scenario cache
+
+logging:
+  level: INFO
+  # Rotating file handler settings.
+  file: logs/uhi.log
+  max_bytes: 10485760       # 10 MB
+  backup_count: 5
+  # Rich console output. Disable for plain CI logs.
+  rich_console: true
+  # Log every raster op's CRS + transform assertion result.
+  log_crs_assertions: true
+
+# -----------------------------------------------------------------------------
+# Raster processing defaults
+# -----------------------------------------------------------------------------
+raster:
+  # Resampling strategy by layer semantics. Phase 2 selects on these keys.
+  #   continuous  -> LST, NDVI, height. Bilinear preserves gradients.
+  #   categorical -> WorldCover, SMOD. Nearest preserves class codes; any
+  #                  interpolation here would invent classes that do not exist.
+  #   density     -> population. Must conserve totals, so area-weighted sum.
+  resampling:
+    continuous: bilinear
+    categorical: nearest
+    density: sum
+  # Cloud-Optimized GeoTIFF write profile.
+  cog:
+    compress: DEFLATE
+    blocksize: 512
+    overview_levels: [2, 4, 8, 16]
+    overview_resampling: average
+  # Chunk size for windowed reads of large rasters (pixels).
+  window_size: 2048
+
+# -----------------------------------------------------------------------------
+# Physical sanity ranges — Phase 2 validators reject data outside these.
+# -----------------------------------------------------------------------------
+# These are plausibility bounds, not measurement precision. A value outside
+# them means a unit error, a scale factor error, or unmasked nodata — all of
+# which must fail loudly rather than propagate into a model.
+valid_ranges:
+  lst_celsius: [10.0, 65.0]     # below 10C impossible in Chennai; above 65C is
+                                # beyond observed urban surface temps
+  ndvi: [-1.0, 1.0]
+  ndbi: [-1.0, 1.0]
+  ndwi: [-1.0, 1.0]
+  albedo: [0.0, 1.0]
+  # Fractional vegetation cover, from the NDVI-threshold method. Clamped by
+  # construction, so 0 and 1 are both legitimate endpoint values.
+  fvc: [0.0, 1.0]
+  # Sentinel-1 C-band backscatter, dB. Calm water and radar shadow fall well
+  # below -25 dB.
+  #
+  # UPPER BOUND WIDENED from +10 to +20 dB after it fired. MEASURED: 1-5 cells
+  # per year exceeded +10 dB (peak +11.8), consistently, in every year
+  # 2016-2025. A defect would not reproduce that stably across ten independent
+  # composites -- this is real physics. Dihedral double-bounce off a
+  # building-ground corner, or a metal roof acting as a corner reflector,
+  # routinely returns +10 to +15 dB in VV over dense cities, which is exactly
+  # what this AOI is.
+  #
+  # The old bound was flagging correct data as an error, which is worse than
+  # not checking: a validator that cries wolf on real physics trains you to
+  # ignore it. +20 dB still catches genuine processing artefacts.
+  backscatter_db: [-50.0, 20.0]
+  building_height_m: [0.0, 300.0]
+  elevation_m: [-10.0, 500.0]
+  slope_deg: [0.0, 90.0]
+  aspect_deg: [0.0, 360.0]
+  population_density: [0.0, 200000.0]   # per km2
+
+# -----------------------------------------------------------------------------
+# Mask construction (Phase 2)
+# -----------------------------------------------------------------------------
+masks:
+  # Fraction of a 100 m analysis cell that must be water (per ESA WorldCover
+  # at 10 m) before the cell is masked. 0.5 = majority rule.
+  #
+  # This is a genuine trade-off, not a neutral default. Lower values mask more
+  # aggressively: they protect the correlation from mixed land/water cells at
+  # coastlines and riverbanks, but discard real urban land near the water,
+  # which is exactly where much of Chennai's population lives. 0.5 keeps
+  # coastal built-up cells in the analysis while excluding cells that are
+  # predominantly sea.
+  water_fraction_threshold: 0.5
+
+  # Minimum land cells required before the pipeline will proceed. A mask that
+  # eats the entire AOI is a bug, not a result.
+  min_land_cells: 1000
+
+  # Vector water is rasterised on a sub-grid this many times finer than the
+  # analysis cell, then averaged, so a cell gets a true areal fraction rather
+  # than being fully masked by any geometry that clips its corner.
+  #
+  # 5 -> 20 m sub-cells on a 100 m grid (25 samples per cell). This is not
+  # cosmetic: OSM carries the whole Bay of Bengal as one generalised polygon,
+  # and all-or-nothing burning of it masked 33.3% of the AOI against the 20.6%
+  # that ESA WorldCover measures as genuinely water. The excess was coastal
+  # urban land.
+  vector_subgrid_factor: 5
+
+  # Which OSM `waterway` values count as open water for masking.
+  #
+  # The Overpass extract used waterway=*, which also returns drains (474),
+  # ditches (75), weirs, dams and lock gates. Those are not water surfaces:
+  # MEASURED, including them masked ~11,000 cells (110 km2) whose mean LST was
+  # 39.1 C, against 29.8 C for known water and 41.7 C for known land. They were
+  # dense city, and dense city near drainage is exactly where heat-vulnerable
+  # populations live -- the worst possible thing to silently delete.
+  open_water_waterways:
+    - river
+    - canal
+    - stream
+    - riverbank
+
+  # OSM water is masked only where the spectral record corroborates it:
+  # the per-pixel MAXIMUM NDWI across all years must exceed this floor.
+  #
+  # WHY: OSM is a map (what was surveyed); WorldCover and NDWI are
+  # observations (what the sensor saw). Chennai's tanks are widely encroached,
+  # built over, or seasonally dry, so the map and the ground disagree often.
+  #
+  # MEASURED trade-off (2020 LST; water ref 29.8 C, land ref 41.7 C):
+  #   rule              osm-only cells   their LST   land cells   corr(NDVI,LST)
+  #   accept all OSM         9,835         38.8 C     132,930        -0.721
+  #   NDWI > -0.30           4,902         37.9 C     137,863        -0.724  <-
+  #   NDWI > -0.20           2,738         36.4 C     140,027        -0.713
+  #   NDWI >  0.00             877         34.5 C     141,888        -0.666
+  #   drop OSM entirely          0            --      142,765        -0.601
+  #
+  # -0.30 is chosen because it is best on BOTH axes: strongest physical
+  # correlation AND ~49 km2 more analysable land than accepting OSM blindly.
+  # Note that dropping OSM altogether is clearly worse (-0.601): OSM genuinely
+  # contributes narrow rivers and canals that both raster sources miss.
+  # Set to null to disable corroboration and trust OSM unconditionally.
+  osm_corroboration_ndwi_floor: -0.30
+
+# -----------------------------------------------------------------------------
+# QA thresholds
+# -----------------------------------------------------------------------------
+qa:
+  # Minimum fraction of valid pixels before a layer is flagged in the QA report.
+  min_valid_fraction: 0.60
+  # Phase 2 regression test: correlation of NDVI vs LST.
+  # WITH water included this comes out POSITIVE (water is both dark in NDVI
+  # terms and cold), which is the physically wrong sign. Masking water must
+  # flip it negative. If it does not, the mask is broken.
+  ndvi_lst_corr_masked_max: -0.20   # masked correlation must be at least this negative
+  ndvi_lst_corr_expect_sign_flip: true
